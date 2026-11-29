@@ -584,7 +584,7 @@ const SECTIONS = [
    ['chart','cArtists','20 artistas con más canciones',1,300],['chart','cAlbums','20 álbumes con más canciones',1,300],['chart','cArtDist','Cuántos artistas tienen cuántas canciones',1,300],
    ['chart','cHeat','Géneros por década',3,400],['table','tVar','Variantes de escritura de un mismo género',3]]},
  {id:'plays',t:'Reproducciones y actividad',d:'Lo que realmente se escucha, y cómo creció la biblioteca. <span id="playsNote"></span>',cards:[
-   ['chart','cTopSongs','20 canciones más reproducidas',1,300],['chart','cTopArtists','15 artistas más reproducidos',1,300],['chart','cPlayGenre','Reproducciones por género',1,300],
+   ['chart','cTopSongs','20 canciones más reproducidas',1,300],['chart','cTopArtists','20 artistas más reproducidos',1,300],['chart','cPlayGenre','Reproducciones por género',1,300],
    ['chart','cPlayDist','Canciones según veces reproducidas',1,280],['chart','cNeverAlb','Álbumes con más canciones sin reproducir',1,300],['chart','cRating','Favoritas por artista',1,300],
    ['chart','cLast','Última reproducción por mes',3,280],['chart','cGrow','Crecimiento de la biblioteca',3,300]]},
  {id:'formatos',t:'Formatos y calidad de audio',d:'Un bitrate alto no implica mejor calidad; por eso se separan los formatos lossless de los que pierden información.',cards:[
@@ -818,11 +818,13 @@ function renderPlays(){
 
   const pa=new Map(); for(const o of played){ if(o.artist) pa.set(o.artist,(pa.get(o.artist)||0)+o.plays); }
   setSub('cTopArtists','suma de reproducciones de sus canciones');
-  hbar('cTopArtists',topN(pa,15),{color:PAL[1],click:a=>addTo('artists',a)});
+  hbar('cTopArtists',topN(pa,20),{color:PAL[1],click:a=>addTo('artists',a)});
 
-  const pg=new Map(); for(const o of played){ for(const g of t1Of(o)) pg.set(g,(pg.get(g)||0)+o.plays); }
-  setSub('cPlayGenre','reproducciones por género tier 1; una canción suma en cada tier 1 que tenga');
-  hbar('cPlayGenre',topN(pg,12),{color:PAL[2],click:k=>addTo('genres',k)});
+  const pg=new Map();
+  for(const o of played) for(const l of o.gset) pg.set(l,(pg.get(l)||0)+o.plays);
+  const pt=topN(pg,18);
+  setSub('cPlayGenre','reproducciones por etiqueta de género; una canción suma en cada etiqueta que tenga');
+  hbar('cPlayGenre',pt,{groups:{names:['Tier 1','Tier 2','Sin clasificar'],colors:[PAL[2],PAL[1],'#6f687c'],of:pt.map(e=>{ const t=tierOf(e[0]); return t===1?0:t===2?1:2; })},click:l=>addTo('genres',l)});
 
   const B=[['0',0,0],['1',1,1],['2 a 5',2,5],['6 a 10',6,10],['11 a 25',11,25],['más de 25',26,1e9]];
   setSub('cPlayDist','sobre '+fi(F.length)+' canciones');

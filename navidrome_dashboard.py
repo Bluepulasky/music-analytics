@@ -202,7 +202,7 @@ input,select,button{font:inherit;font-size:13px}
 input,select{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px}
 input[type=number]{width:84px}
 .pick input{width:190px}
-.chips{display:flex;flex-wrap:wrap;gap:4px;max-width:260px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;max-width:320px}
 .chip{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
 .chip[aria-pressed=true]{background:var(--amber);border-color:var(--amber);color:#1b1410}
 .chip small{opacity:.65}
@@ -526,7 +526,10 @@ function vbar(id,labels,vals,o){
     o.click ? p=>o.click(p.customdata) : null);
 }
 function pie(id,labels,vals,colors,click){
-  show(id,[{type:'pie',labels,values:vals,hole:.55,sort:false,marker:{colors},textinfo:'percent',textfont:{color:'#15121a',size:12},
+  show(id,[{type:'pie',labels,values:vals,hole:.55,sort:false,marker:{colors},
+    textinfo:'none',
+    texttemplate: labels.map(l => l === 'Sin tier 1' ? '' : '%{percent}'),
+    textfont:{color:'#ffffff',size:12,family:'apple-system-ui,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif'},
     hovertemplate:'%{label}: %{value} (%{percent})<extra></extra>'}],
     {showlegend:true,legend:{orientation:'v',x:1.02,y:.5,font:{size:11}},margin:{l:6,r:6,t:6,b:6}},
     click ? p=>click(p.label) : null);
@@ -764,7 +767,7 @@ function renderMusic(){
   setSub('cGenreTop',frac(wg.length,F.length)+' tienen género · '+fi(gm.size)+' etiquetas distintas');
   hbar('cGenreTop',gt,{groups:{names:['Tier 1','Tier 2','Sin clasificar'],colors:[PAL[2],PAL[1],'#6f687c'],of:gt.map(e=>{ const t=tierOf(e[0]); return t===1?0:t===2?1:2; })},click:l=>addTo('genres',l)});
 
-  const real=topN(countBy(F,o=>o.prim),999), t10=real.slice(0,10);
+  const real=topN(countBy(F,o=>o.prim),999), t10=real.slice(0,5);
   const rest=sum(real.slice(10),e=>e[1]), none=F.filter(o=>!o.prim).length;
   const lab=t10.map(e=>e[0]), val=t10.map(e=>e[1]), col=t10.map((_,i)=>PAL[i%PAL.length]);
   if(rest>0){ lab.push('Otros'); val.push(rest); col.push('#6f687c'); }
@@ -865,7 +868,7 @@ function renderFormats(){
 
   const wb=F.filter(o=>o.br>0);
   setSub('cBrHist',frac(wb.length,F.length)+' con bitrate · tramos de 16 kbps, coloreado por tipo de formato');
-  show('cBrHist',CLASSES.map(c=>({type:'histogram',name:c,x:wb.filter(o=>o.cls===c).map(o=>o.br),xbins:{size:16},marker:{color:CLSCOL[c]},hovertemplate:'%{x} kbps: %{y}<extra>'+c+'</extra>'})).filter(t=>t.x.length),
+  show('cBrHist',CLASSES.map(c=>({type:'histogram',name:c,x:wb.filter(o=>o.cls===c).map(o=>o.br>1200?1208:o.br),xbins:{size:16, end:1216},marker:{color:CLSCOL[c]},hovertemplate:'%{x} kbps: %{y}<extra>'+c+'</extra>'})).filter(t=>t.x.length),
     {barmode:'stack',showlegend:true,xaxis:{title:{text:'kbps'}},yaxis:{title:{text:'canciones'}},margin:{l:48,r:8,t:6,b:50}});
 
   const BR=[['hasta 160',0,160],['hasta 256',160,256],['hasta 320',257,320],['hasta 640',321,639],['hasta 1200',640,1200],['1200 o más',1201,1e9]];

@@ -23,14 +23,18 @@ import random
 import string
 import sys
 import webbrowser
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, date
 from pathlib import Path
+import re
 
 import requests
 import yaml
 
 NAVIDROME_URL = "http://192.168.1.99:4533"
 BATCH_SIZE = 500
+AÑO = 2026          # etiqueta del wrapped: los contadores de Navidrome son desde que empezaste (2026)
+BIRTH_YEAR = 1989   # opcional: tu año de nacimiento, solo para comparar con el "listening age"
 
 # False: Plotly se carga desde el CDN (necesita internet al abrir el HTML).
 # True: lo embebe en el archivo (necesita `pip install plotly`, suma ~4 MB).
@@ -93,7 +97,6 @@ def fetch_songs(params):
         songs.extend(new)
         offset += len(batch)
 
-    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Total: {len(songs)} canciones")
     return songs
 
 
@@ -134,36 +137,334 @@ def load_generos():
         sys.exit("generos.yaml: alias que apuntan a algo que no existe: " + "; ".join(bad))
     return {"tier1": tier1, "tier2": tier2, "alias": alias}
 
+
+PLACEHOLDERS = {"[unknown artist]", "[unknown album]", "[unknown]"}
+
+
+def clean(v):
+    s = "" if v is None else str(v).strip()
+    return "" if s.lower() in PLACEHOLDERS else s
+
+
+def tnorm(t):
+    return re.sub(r"[\s\-_/]+", " ", str(t).lower()).strip()
+
+def build_taxonomy_maps(taxonomy):
+    return {
+        "tier1": {tnorm(g): g for g in taxonomy["tier1"]},
+        "tier2": {
+            tnorm(k): (k, v)
+            for k, v in taxonomy["tier2"].items()
+        },
+        "alias": {
+            tnorm(a): tnorm(c)
+            for a, c in taxonomy["alias"].items()
+        },
+    }
+
+
+def resolve(tag, maps):
+    k = tnorm(tag)
+    k = maps["alias"].get(k, k)
+
+    if k in maps["tier1"]:
+        return maps["tier1"][k], 1, None
+
+    if k in maps["tier2"]:
+        return maps["tier2"][k][0], 2, maps["tier2"][k][1]
+
+    return str(tag).strip(), 0, None
+
+
+def classify(tags, taxonomy, maps):
+    t1, t2, sin, cand = [], [], [], set()
+
+    for tag in tags:
+        name, tier, parents = resolve(tag, maps)
+
+        if tier == 1 and name not in t1:
+            t1.append(name)
+        elif tier == 2 and name not in t2:
+            t2.append(name)
+            cand.update(parents)
+        elif tier == 0 and name not in sin:
+            sin.append(name)
+
+    if not t1:
+        prim = next((g for g in taxonomy["tier1"] if g in cand), None)
+        if prim:
+            t1 = [prim]
+
+    return t1, t2, sin
+
+def tags_of(song):
+    genres = [
+        g.get("name", "") if isinstance(g, dict) else str(g)
+        for g in (song.get("genres") or [])
+    ]
+
+    if not genres:
+        genres = re.split(r"\s*[;•]\s*", str(song.get("genre") or ""))
+
+    return [t for t in (clean(g) for g in genres) if t]
+
+
+def top(counter, n=5):
+    return [
+        {"rank": i, "genre": name, "plays": count}
+        for i, (name, count) in enumerate(counter.most_common(n), 1)
+    ]
+
+
+def compute_wrapped(songs, taxonomy):
+    """Calcula las estadísticas Wrapped a partir de la biblioteca original."""
+    maps = build_taxonomy_maps(taxonomy)
+    played = []
+
+    for s in songs:
+        plays = int(s.get("playCount") or 0)
+        if plays <= 0:
+            continue
+
+        artist = clean(s.get("artist"))
+        album = clean(s.get("album"))
+        title = clean(s.get("title"))
+        duration = int(s.get("duration") or 0)
+
+        tags = tags_of(s)
+        t1, t2, sin = classify(tags, taxonomy, maps)
+
+        album_id = s.get("albumId")
+        album_key = (str(album_id) if album_id else f"{artist}||{album}") if album else None
+
+        played.append({
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "album_key": album_key,
+            "year": int(s.get("year") or 0),
+            "duration": duration,
+            "plays": plays,
+            "minutes": plays * duration / 60,
+            "tags": tags,
+            "t1": t1,
+            "t2": t2,
+            "sin": sin,
+        })
+
+    # Totales generales
+    minutes = sum(s["minutes"] for s in played)
+    total_plays = sum(s["plays"] for s in played)
+
+    artists = {s["artist"] for s in played if s["artist"]}
+    
+    # Reproducciones por género
+    def plays_by(col):
+        counter = Counter()
+        for song in played:
+            for label in song[col]:
+                counter[label] += song["plays"]
+        return counter
+
+    c1 = plays_by("t1")
+    c2 = plays_by("t2")
+    csin = plays_by("sin")
+
+    # Top 20 canciones
+    top_songs = sorted(
+        played,
+        key=lambda s: (s["plays"], s["minutes"]),
+        reverse=True
+    )[:20]
+
+    top_songs = [
+        {
+            "rank": i,
+            "title": s["title"],
+            "artist": s["artist"],
+            "plays": s["plays"],
+            "minutes": round(s["minutes"], 1),
+        }
+        for i, s in enumerate(top_songs, 1)
+    ]
+
+    # Top 5 artistas por minutos
+    artist_stats = {}
+
+    for s in played:
+        artist = s["artist"]
+        if not artist:
+            continue
+
+        a = artist_stats.setdefault(artist, {
+            "minutes": 0,
+            "plays": 0,
+            "songs": 0,
+        })
+
+        a["minutes"] += s["minutes"]
+        a["plays"] += s["plays"]
+        a["songs"] += 1
+
+    top_artists = sorted(
+        artist_stats.items(),
+        key=lambda x: x[1]["minutes"],
+        reverse=True
+    )[:5]
+
+    top_artists = [
+        {
+            "rank": i,
+            "artist": artist,
+            "minutes": round(stats["minutes"]),
+            "plays": stats["plays"],
+            "songs": stats["songs"],
+        }
+        for i, (artist, stats) in enumerate(top_artists, 1)
+    ]
+
+    # Top 5 álbumes por minutos
+    album_stats = {}
+
+    for s in played:
+        key = s["album_key"]
+        if not key:
+            continue
+
+        a = album_stats.setdefault(key, {
+            "album": s["album"],
+            "artists": Counter(),
+            "minutes": 0,
+            "plays": 0,
+        })
+
+        if s["artist"]:
+            a["artists"][s["artist"]] += 1
+
+        a["minutes"] += s["minutes"]
+        a["plays"] += s["plays"]
+
+    top_albums = sorted(
+        album_stats.values(),
+        key=lambda a: a["minutes"],
+        reverse=True
+    )[:5]
+
+    top_albums = [
+        {
+            "rank": i,
+            "album": a["album"],
+            "artist": a["artists"].most_common(1)[0][0] if a["artists"] else "",
+            "minutes": round(a["minutes"]),
+            "plays": a["plays"],
+        }
+        for i, a in enumerate(top_albums, 1)
+    ]
+
+    # Listening age
+    years = {}
+
+    for s in played:
+        if s["year"] > 0:
+            years[s["year"]] = years.get(s["year"], 0) + s["plays"]
+
+    listening_age = None
+
+    if years:
+        lo, hi = min(years), max(years)
+        starts = list(range(lo, hi - 3)) or [lo]
+
+        best = max(
+            starts,
+            key=lambda y: sum(years.get(year, 0) for year in range(y, y + 5))
+        )
+
+        window_plays = sum(
+            years.get(year, 0) for year in range(best, best + 5)
+        )
+
+        center = best + 2
+        now = date.today().year
+        age = round(now - center + 18.5)
+
+        listening_age = {
+            "age": age,
+            "window_start": best,
+            "window_end": best + 4,
+            "window_plays": window_plays,
+            "window_percentage": window_plays / sum(years.values()),
+            "birth_year": BIRTH_YEAR,
+            "real_age": now - BIRTH_YEAR if BIRTH_YEAR else None,
+            "difference": age - (now - BIRTH_YEAR) if BIRTH_YEAR else None,
+        }
+
+    return {
+        "year": AÑO,
+        "years": list(range(AÑO, date.today().year + 1)),
+        "distinct_songs": len(played),
+        "total_plays": total_plays,
+        "minutes": round(minutes, 1),
+        "hours": round(minutes / 60, 1),
+        "days": round(minutes / 1440, 2),
+        "artists": len(artists),
+        "genres": {
+            "tier1_count": len(c1),
+            "tier2_count": len(c2),
+            "unclassified_count": len(csin),
+            "tier1": top(c1),
+            "tier2": top(c2),
+        },
+        "top_songs": top_songs,
+        "top_artists": top_artists,
+        "top_albums": top_albums,
+        "listening_age": listening_age,
+    }
+
 def plotly_tag():
     if EMBED_PLOTLY:
         try:
             from plotly.offline import get_plotlyjs
             return f"<script>{get_plotlyjs()}</script>"
         except ImportError:
-            print("EMBED_PLOTLY=True pero falta `pip install plotly`; uso el CDN.")
+            pass
     return f'<script src="{PLOTLY_CDN}"></script>'
 
 
 def build_html(songs):
+    taxonomy = load_generos()
+    wrapped = compute_wrapped(songs, taxonomy)
+
     payload = {
         "generated": datetime.now().isoformat(timespec="minutes"),
         "cols": COLS,
         "rows": [to_row(s) for s in songs],
-        "taxonomy": load_generos(),
+        "taxonomy": taxonomy,
+        "wrapped": wrapped,
     }
+
     blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     blob = blob.replace("</", "<\\/").replace("<!--", "<\\!--")
-    return TEMPLATE.replace("/*@@PLOTLY@@*/", plotly_tag()).replace("/*@@DATA@@*/", blob)
 
+    return TEMPLATE.replace(
+        "/*@@PLOTLY@@*/", plotly_tag()
+    ).replace(
+        "/*@@DATA@@*/", blob
+    )
 
 def main():
     user, password = load_credentials()
-    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Pidiendo la biblioteca a {NAVIDROME_URL} ...")
+
+
     songs = fetch_songs(auth_params(user, password))
+
     if not songs:
         sys.exit("Navidrome no devolvió canciones.")
+
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+
     OUTPUT.write_text(build_html(songs), encoding="utf-8")
-    print(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Listo → {OUTPUT}")
+
+
     if "--open" in sys.argv:
         webbrowser.open(OUTPUT.as_uri())
 
@@ -178,11 +479,11 @@ TEMPLATE = r"""<!doctype html>
 <link rel="apple-touch-icon" href="/logo_copia_apple.png">
 /*@@PLOTLY@@*/
 <style>
-:root{--bg:#15121a;--panel:#1e1a25;--panel2:#292331;--line:#352f41;--text:#ece6dc;--dim:#a39cae;--amber:#e8a33d;--teal:#4fb3a9;--rose:#d9647a}
+:root{--bg:#090c14;--panel:#131920;--panel2:#131920;--line:#3c404a;--text:#e6ebf2;--dim:#8a93a3;--amber:#2fb886;--teal:#4fb3a9;--rose:#d9647a}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth;scroll-padding-top:150px}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-h1,h2,h3,.big,.kpi .v,.stat{font-family:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;font-weight:600;letter-spacing:-.01em}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Segoe UI,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+h1,h2,h3,.big,.kpi .v,.stat{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;font-weight:650;letter-spacing:-.02em}
 a{color:var(--amber);text-decoration:none}
 a:hover{text-decoration:underline}
 :focus-visible{outline:2px solid var(--amber);outline-offset:2px}
@@ -190,7 +491,7 @@ a:hover{text-decoration:underline}
 .top h1{margin:0;font-size:30px}
 .meta{margin:2px 0 0;color:var(--dim);font-size:13px}
 nav{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px}
-.filters{position:sticky;top:0;z-index:20;background:rgba(21,18,26,.96);backdrop-filter:blur(6px);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.filters{position:sticky;top:0;z-index:20;background:rgba(9,12,20,.96);backdrop-filter:blur(6px);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .filters>summary{cursor:pointer;padding:8px 24px;font-size:14px;list-style:none;display:flex;justify-content:space-between;gap:12px;max-width:1500px;margin:0 auto}
 .filters>summary::-webkit-details-marker{display:none}
 #count{color:var(--amber)}
@@ -204,10 +505,10 @@ input[type=number]{width:84px}
 .pick input{width:190px}
 .chips{display:flex;flex-wrap:wrap;gap:4px;max-width:320px}
 .chip{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
-.chip[aria-pressed=true]{background:var(--amber);border-color:var(--amber);color:#1b1410}
+.chip[aria-pressed=true]{background:var(--amber);border-color:var(--amber);color:#04140d}
 .chip small{opacity:.65}
 .btn{background:transparent;border:1px solid var(--amber);color:var(--amber);border-radius:6px;padding:6px 12px;cursor:pointer}
-.btn:hover{background:var(--amber);color:#1b1410}
+.btn:hover{background:var(--amber);color:#04140d}
 main{max-width:1500px;margin:0 auto;padding:20px 24px 40px}
 section{margin-top:44px}
 .shead{display:flex;flex-wrap:wrap;gap:8px 24px;justify-content:space-between;align-items:flex-end;margin-bottom:14px}
@@ -215,7 +516,7 @@ section{margin-top:44px}
 .shead p{margin:2px 0 0;color:var(--dim);font-size:14px;max-width:70ch}
 .seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .seg button{background:var(--panel);color:var(--dim);border:0;padding:6px 14px;cursor:pointer}
-.seg button[aria-pressed=true]{background:var(--amber);color:#1b1410}
+.seg button[aria-pressed=true]{background:var(--amber);color:#04140d}
 .hero{position:relative;overflow:hidden;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:30px 34px;margin-bottom:14px}
 .hero::after{content:"";position:absolute;right:-110px;top:50%;width:380px;height:380px;transform:translateY(-50%);border-radius:50%;opacity:.55;pointer-events:none;transparent 1px 7px)}
 .hero>*{position:relative;z-index:1}
@@ -223,9 +524,9 @@ section{margin-top:44px}
 .big{font-size:clamp(34px,6vw,62px);line-height:1.08;margin:4px 0}
 .big span{color:var(--amber)}
 .hero .row{display:flex;flex-wrap:wrap;gap:6px 40px;align-items:baseline}
-.hero .sz{font-size:clamp(22px,3vw,32px);font-family:"Iowan Old Style",Georgia,serif}
+.hero .sz{font-size:clamp(22px,3vw,32px);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif}
 .hero .sub2{color:var(--dim);font-size:13px}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
 .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
 .kpi .l{color:var(--dim);font-size:13px}
 .kpi .v{font-size:28px;line-height:1.2}
@@ -241,10 +542,11 @@ section{margin-top:44px}
 .rank li{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line)}
 .rank li span{color:var(--dim)}
 .stat{font-size:44px;line-height:1.1}
+.stat span{color:var(--amber)}
 .dim{color:var(--dim)}
 .ind{display:grid;grid-template-columns:1fr;gap:10px}
 .ind div{border-bottom:1px solid var(--line);padding-bottom:8px}
-.ind b{font-family:"Iowan Old Style",Georgia,serif;font-size:24px;margin-right:8px}
+.ind b{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;font-size:24px;margin-right:8px}
 .ind small{display:block;color:var(--dim);font-size:12px}
 table{width:100%;border-collapse:collapse}
 th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;font-size:13px;vertical-align:top}
@@ -260,12 +562,40 @@ th.s{color:var(--amber)}
 .tpager button{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
 .tpager button:disabled{opacity:.4;cursor:default}
 .mk{display:inline-block;background:rgba(217,100,122,.16);color:#f0a3b2;border-radius:4px;padding:1px 6px;font-size:11.5px;margin:0 4px 2px 0}
-.ft .bar{background:var(--panel2);border-radius:4px;height:8px;min-width:90px}
+.ft .bar{background:var(--line);border-radius:4px;height:8px;min-width:90px}
 .ft .bar i{display:block;height:100%;border-radius:4px;background:var(--teal)}
 .note{color:var(--dim);font-size:12.5px;margin:10px 0 0}
 footer{max-width:1500px;margin:0 auto;padding:0 24px 60px;color:var(--dim);font-size:13px}
 footer summary{cursor:pointer;color:var(--text)}
 footer li{margin:4px 0}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+.tab{background:var(--panel);color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:8px 20px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;font-size:20px;font-weight:600;cursor:pointer}
+.tab:hover{border-color:var(--amber);color:var(--text)}
+.tab[aria-pressed=true]{background:var(--amber);border-color:var(--amber);color:#04140d}
+[hidden]{display:none!important}
+.wlist{margin:6px 0 0;padding:0;list-style:none}
+.wlist li{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+.wlist b{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;color:var(--amber);font-size:18px}
+.wlist .wl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wlist .wa{color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wlist .r{color:var(--dim);font-size:12.5px;text-align:right;white-space:nowrap}
+.wbar{background:var(--line);border-radius:4px;height:6px;margin-top:5px}
+.wbar i{display:block;height:100%;border-radius:4px;background:var(--amber)}
+.wyear{font-size:24px;font-weight:600;padding:12px 18px;min-width:180px;border-radius:10px;cursor:pointer}
+.tab{font-size:15px;font-weight:600;letter-spacing:-.01em;padding:8px 18px}
+#view-wrapped .shead h2{font-size:24px;font-weight:700;letter-spacing:-.02em}
+#view-wrapped .card h3,#view-wrapped .kpi .l{font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);font-weight:600}
+#view-wrapped .card .sub{font-size:13px}
+#view-wrapped .kpi .v{font-size:36px;font-weight:650;letter-spacing:-.03em}
+#view-wrapped .stat{font-size:56px;font-weight:650;letter-spacing:-.03em}
+#view-wrapped .wlist li{grid-template-columns:32px minmax(0,1fr) auto;padding:11px 0}
+#view-wrapped .wlist b{font-size:15px;font-weight:600;color:var(--dim)}
+#view-wrapped .wlist .wl{font-size:15px;font-weight:500}
+#view-wrapped .wlist .r{font-size:20px;font-weight:650;letter-spacing:-.02em;color:var(--text)}
+#view-wrapped .wlist .r small{font-size:12px;font-weight:500;letter-spacing:0;color:var(--dim);margin-left:4px}
+#view-wrapped .card h3{color:#f2f5fa}
+#view-wrapped .ar{color:var(--amber)}
+#view-wrapped .hero .lab{font-size:clamp(30px,5vw,52px);font-weight:700;letter-spacing:-.03em;line-height:1.1;color:#f2f5fa;margin-bottom:8px}
 @media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.w3{grid-column:span 2}}
 @media(max-width:760px){
   .grid{grid-template-columns:minmax(0,1fr)}.w2,.w3{grid-column:auto}
@@ -279,14 +609,14 @@ footer li{margin:4px 0}
 <body>
 <header class="top">
   <div>
-    <h1>Biblioteca musical</h1>
-    <p class="meta" id="meta"></p>
+    <div class="tabs" role="tablist"><button type="button" class="tab" data-tab="lib" aria-pressed="true">Biblioteca musical</button><button type="button" class="tab" data-tab="wrapped" aria-pressed="false">NavidromeWrapped</button></div>
   </div>
-  <nav>
+  <nav id="libnav">
     <a href="#resumen">Resumen</a><a href="#tiempo">Tiempo</a><a href="#musica">Música</a><a href="#plays">Reproducciones</a><a href="#formatos">Formatos</a><a href="#metadatos">Metadatos</a><a href="#coleccion">Colección</a>
   </nav>
 </header>
 
+<div id="view-lib">
 <details class="filters" id="filters" open>
   <summary><span>Filtros</span><span id="count"></span></summary>
   <div class="f-row">
@@ -306,10 +636,8 @@ footer li{margin:4px 0}
 <main>
   <section id="resumen">
     <div class="hero">
-      <div class="lab">Duración total de la biblioteca</div>
+      <div class="lab">Duración biblioteca</div>
       <div class="big" id="kDur"></div>
-      <div class="sub2" id="kDurSub"></div>
-      <div class="row" style="margin-top:14px"><span class="sz" id="kSize"></span><span class="sub2" id="kSizeSub"></span></div>
     </div>
     <div class="kpis" id="kpis"></div>
   </section>
@@ -320,6 +648,8 @@ footer li{margin:4px 0}
   <details>
     <summary>Cómo se calcula cada cosa</summary>
     <ul>
+      <li id="meta"></li>
+      <li>Wrapped, duración de la biblioteca y artistas nuevos: usan la fecha de alta de cada archivo (cuando Navidrome lo indexó). Duración = suma de las canciones dadas de alta en el año; el % es sobre la duración de la biblioteca al 1 de enero. Artista nuevo = su primera canción se dio de alta ese año; el % es sobre los artistas que ya existían. Si todo se indexó en el mismo año, el año anterior no tiene base y no hay %.</li>
       <li>Todo sale del inventario que devuelve Navidrome; no se completan ni se corrigen datos. Cada fila es un archivo (registro); artistas y álbumes se cuentan como valores únicos.</li>
       <li>Álbum único: el id de álbum de Navidrome; si no viniera, la combinación artista + álbum. Así dos «Greatest Hits» de artistas distintos no se mezclan.</li>
       <li>Vacío: campo sin valor, año o números en 0, o los marcadores [Unknown Artist] / [Unknown Album] que Navidrome pone cuando falta el dato. Un valor poco habitual no se considera error.</li>
@@ -332,6 +662,8 @@ footer li{margin:4px 0}
     </ul>
   </details>
 </footer>
+</div>
+<div id="view-wrapped" hidden></div>
 
 <script>
 (function(){
@@ -440,8 +772,8 @@ const T1NAMES = new Set(TIER1), T2NAMES = new Set([...T2.values()].map(v=>v.name
 const tierOf = l => T1NAMES.has(l) ? 1 : T2NAMES.has(l) ? 2 : 0;
 const t1Of = o => [...o.gset].filter(l=>T1NAMES.has(l));
 
-const PAL = ['#e8a33d','#4fb3a9','#9a86e0','#d9647a','#5fa8e8','#9fc062','#d98a5f','#c07fb5','#7fc4d6','#bfae6a'];
-const CLSCOL = {'Lossless':'#4fb3a9','Con pérdida':'#d9647a','Otro':'#8a8494'};
+const PAL = ['#2fb886','#e8a33d','#9a86e0','#d9647a','#5fa8e8','#9fc062','#d98a5f','#c07fb5','#7fc4d6','#bfae6a'];
+const CLSCOL = {'Lossless':'#4fb3a9','Con pérdida':'#d9647a','Otro':'#8a93a3'};
 const CLASSES = ['Lossless','Con pérdida','Otro'];
 const FMTS = topN(countBy(R,o=>o.fmt),999);
 const FC = new Map(FMTS.map((e,i)=>[e[0],PAL[i%PAL.length]]));
@@ -479,9 +811,9 @@ function lay(x){
   x = x||{};
   const ax = o => Object.assign({gridcolor:GRID,zerolinecolor:GRID,linecolor:GRID,automargin:true,tickfont:{size:11}},o||{});
   const base = {paper_bgcolor:'rgba(0,0,0,0)',plot_bgcolor:'rgba(0,0,0,0)',
-    font:{family:'system-ui,-apple-system,"Segoe UI",Roboto,sans-serif',color:'#d9d2c7',size:12},
+    font:{family:'-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif',color:'#d5dbe6',size:12},
     margin:{l:40,r:12,t:6,b:36},colorway:PAL,showlegend:false,bargap:.18,
-    hoverlabel:{bgcolor:'#2b2536',bordercolor:'#4a4259',font:{color:'#ece6dc'}},
+    hoverlabel:{bgcolor:'#131920',bordercolor:'#3c404a',font:{color:'#e6ebf2'}},
     legend:{orientation:'h',y:-.2,font:{size:11}}};
   return Object.assign(base,x,{xaxis:ax(x.xaxis),yaxis:ax(x.yaxis)});
 }
@@ -529,7 +861,7 @@ function pie(id,labels,vals,colors,click){
   show(id,[{type:'pie',labels,values:vals,hole:.55,sort:false,marker:{colors},
     textinfo:'none',
     texttemplate: labels.map(l => l === 'Sin tier 1' ? '' : '%{percent}'),
-    textfont:{color:'#ffffff',size:12,family:'apple-system-ui,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif'},
+    textfont:{color:'#ffffff',size:12,family:'-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif'},
     hovertemplate:'%{label}: %{value} (%{percent})<extra></extra>'}],
     {showlegend:true,legend:{orientation:'v',x:1.02,y:.5,font:{size:11}},margin:{l:6,r:6,t:6,b:6}},
     click ? p=>click(p.label) : null);
@@ -696,8 +1028,6 @@ function renderKpis(){
   const d=Math.floor(secs/86400), h=Math.floor((secs%86400)/3600), m=Math.floor((secs%3600)/60);
   $('kDur').innerHTML='<span>'+fi(d)+'</span> días <span>'+h+'</span> h <span>'+m+'</span> min';
   setText('kDurSub',fi(secs/3600)+' horas de música continua en '+fi(n)+' canciones');
-  setText('kSize',f1(bytes/1e9)+' GB');
-  setText('kSizeSub',n ? f1(bytes/n/1e6)+' MB por canción en promedio' : '');
   const art=new Set(), alb=new Set();
   let yMin=Infinity,yMax=-Infinity,wg=0,wt=0,wy=0,cm=0,pl=0,tp=0,st=0;
   for(const o of F){
@@ -707,9 +1037,11 @@ function renderKpis(){
   }
   const K=[
     ['Canciones',fi(n),'registros'+(filtered()?', de '+fi(R.length)+' en la biblioteca':' del inventario')],
-    ['Artistas',fi(art.size),'valores distintos del campo artist'],
-    ['Álbumes',fi(alb.size),'álbumes únicos, no filas'],
-    ['Año más antiguo y más reciente',wy?yMin+' a '+yMax:'sin datos',frac(wy,n)+' tienen año'],
+    ['Artistas',fi(art.size),'distintos'],
+    ['Álbumes',fi(alb.size),'únicos'],
+    ['Música continua',fi(secs/3600)+' h','en '+fi(n)+' canciones'],
+    ['Tamaño',f1(bytes/1e9)+' GB',n ? f1(bytes/n/1e6)+' MB por canción en promedio' : ''],
+    ['Años',wy?yMin+' a '+yMax:'sin datos',frac(wy,n)+' tienen año'],
     ['Con género',pcs(wg,n),frac(wg,n)],
     ['Con género tier 1',pcs(wt,n),frac(wt,n)],
     ['Metadatos completos',pcs(cm,n),frac(cm,n)+' con los 9 campos'],
@@ -765,13 +1097,13 @@ function renderMusic(){
   const gt=topN(gm,20);
   setText('cGenreTop-t','20 géneros más frecuentes');
   setSub('cGenreTop',frac(wg.length,F.length)+' tienen género · '+fi(gm.size)+' etiquetas distintas');
-  hbar('cGenreTop',gt,{groups:{names:['Tier 1','Tier 2','Sin clasificar'],colors:[PAL[2],PAL[1],'#6f687c'],of:gt.map(e=>{ const t=tierOf(e[0]); return t===1?0:t===2?1:2; })},click:l=>addTo('genres',l)});
+  hbar('cGenreTop',gt,{groups:{names:['Tier 1','Tier 2','Sin clasificar'],colors:[PAL[2],PAL[1],'#5b616d'],of:gt.map(e=>{ const t=tierOf(e[0]); return t===1?0:t===2?1:2; })},click:l=>addTo('genres',l)});
 
   const real=topN(countBy(F,o=>o.prim),999), t10=real.slice(0,5);
   const rest=sum(real.slice(10),e=>e[1]), none=F.filter(o=>!o.prim).length;
   const lab=t10.map(e=>e[0]), val=t10.map(e=>e[1]), col=t10.map((_,i)=>PAL[i%PAL.length]);
-  if(rest>0){ lab.push('Otros'); val.push(rest); col.push('#6f687c'); }
-  if(none>0){ lab.push('Sin tier 1'); val.push(none); col.push('#8a8494'); }
+  if(rest>0){ lab.push('Otros'); val.push(rest); col.push('#5b616d'); }
+  if(none>0){ lab.push('Sin tier 1'); val.push(none); col.push('#8a93a3'); }
   setText('cGenrePie-t','Género principal (tier 1)');
   setSub('cGenrePie','sobre '+fi(F.length)+' canciones; cada una cuenta una vez, en su género principal según el orden de generos.yaml');
   pie('cGenrePie',lab,val,col,l=>{ if(T1NAMES.has(l)) addTo('genres',l); });
@@ -799,7 +1131,7 @@ function renderMusic(){
   setText('cHeat-t','Género tier 1 por década');
   setSub('cHeat',frac(gd.length,F.length)+' tienen género tier 1 y año · una canción suma en cada tier 1 que tenga · los 15 más frecuentes');
   show('cHeat',gset.length&&dset.length?[{type:'heatmap',z,x:dset.map(d=>d+'s'),y:gset,xgap:2,ygap:2,
-    colorscale:[[0,'#2f2839'],[.5,'#9a6a3a'],[1,'#e8a33d']],colorbar:{thickness:10,len:.9},
+    colorscale:[[0,'#131920'],[.5,'#1c6b52'],[1,'#2fb886']],colorbar:{thickness:10,len:.9},
     hovertemplate:'%{y} en %{x}: %{z} canciones<extra></extra>'}]:[],
     {yaxis:{type:'category',autorange:'reversed'},xaxis:{type:'category'},margin:{l:8,r:8,t:6,b:30}});
 
@@ -827,7 +1159,7 @@ function renderPlays(){
   for(const o of played) for(const l of o.gset) pg.set(l,(pg.get(l)||0)+o.plays);
   const pt=topN(pg,18);
   setSub('cPlayGenre','reproducciones por etiqueta de género; una canción suma en cada etiqueta que tenga');
-  hbar('cPlayGenre',pt,{groups:{names:['Tier 1','Tier 2','Sin clasificar'],colors:[PAL[2],PAL[1],'#6f687c'],of:pt.map(e=>{ const t=tierOf(e[0]); return t===1?0:t===2?1:2; })},click:l=>addTo('genres',l)});
+  hbar('cPlayGenre',pt,{groups:{names:['Tier 1','Tier 2','Sin clasificar'],colors:[PAL[2],PAL[1],'#5b616d'],of:pt.map(e=>{ const t=tierOf(e[0]); return t===1?0:t===2?1:2; })},click:l=>addTo('genres',l)});
 
   const B=[['0',0,0],['1',1,1],['2 a 5',2,5],['6 a 10',6,10],['11 a 25',11,25],['más de 25',26,1e9]];
   setSub('cPlayDist','sobre '+fi(F.length)+' canciones');
@@ -979,7 +1311,7 @@ function renderCollection(){
   setSub('cScatter',frac(sc.length,F.length)+' con duración, tamaño y bitrate · el color indica el bitrate');
   show('cScatter',[{type:'scattergl',mode:'markers',x:sc.map(o=>o.dur/60),y:sc.map(o=>o.sz/1e6),
     customdata:sc.map(o=>(o.title||'(sin título)')+' ('+(o.artist||'sin artista')+') · '+o.fmt+' · '+o.br+' kbps'),
-    marker:{size:4,opacity:.65,color:sc.map(o=>o.br),colorscale:[[0,'#4a3f6b'],[.5,'#9a86e0'],[1,'#e8a33d']],colorbar:{title:{text:'kbps'},thickness:10,len:.85}},
+    marker:{size:4,opacity:.65,color:sc.map(o=>o.br),colorscale:[[0,'#3c404a'],[.5,'#7fd8b6'],[1,'#2fb886']],colorbar:{title:{text:'kbps'},thickness:10,len:.85}},
     hovertemplate:'%{customdata}<br>%{x:.1f} min · %{y:.1f} MB<extra></extra>'}],
     {xaxis:{title:{text:'minutos'}},yaxis:{title:{text:'MB'}},margin:{l:52,r:8,t:6,b:46}});
 
@@ -1005,6 +1337,69 @@ function update(){
   F=R.filter(passes);
   renderKpis(); renderTime(); renderMusic(); renderPlays(); renderFormats(); renderMeta(); renderCollection();
 }
+
+/* ---------- NavidromeWrapped ---------- */
+const WR = RAW.wrapped;
+const WY = (WR.years && WR.years.length ? WR.years : [WR.year]).slice().sort((a,b)=>b-a);
+const lhtml = (x,label) => x.title!==undefined && x.artist!==undefined
+  ? esc(x.title)+' / <span class="ar">'+esc(x.artist)+'</span>' : esc(label(x));
+function wList(arr, label, sub, val, right){
+  const mx = Math.max(1, ...arr.map(val));
+  return '<ol class="wlist">'+arr.map(x=>'<li><b>'+x.rank+'</b><div><div class="wl" title="'+esc(label(x))+'">'+lhtml(x,label)+'</div>'
+    +(sub(x)?'<div class="wa'+(x.album!==undefined?' ar':'')+'">'+esc(sub(x))+'</div>':'')+'</div><span class="r">'+right(x)+'</span></li>').join('')+'</ol>';
+}
+const wCard = (t,s,body,w) => '<article class="card w'+(w||1)+'"><h3>'+t+'</h3>'+body+'</article>';
+function renderWrapped(){
+  const y = $('wYear').value, G = WR.genres, LA = WR.listening_age;
+  $('wTitle').textContent = 'NavidromeWrapped - Tu ' + y + ' en música';
+  if(!WR.total_plays){ $('wBody').innerHTML='<div class="card"><div class="empty">Navidrome no devolvió reproducciones para este usuario.</div></div>'; return; }
+  const d = Math.floor(WR.minutes/1440), h = Math.floor((WR.minutes%1440)/60), m = Math.floor(WR.minutes%60);
+  const hero = '<div class="hero">'
+    +'<div class="big"><span>'+fi(WR.minutes)+'</span> minutos</div>'
+    +'<div class="sub2" style="font-size: 16px; color:#ddd;">'+f1(WR.hours)+' horas de reproducción</div></div>';
+  const Y = +y, ys = new Date(Y,0,1), prevA = new Set();
+  let secBefore = 0, secAdded = 0;
+  for(const o of R){ if(o.created && o.created < ys){ secBefore += o.dur; if(o.artist) prevA.add(o.artist); } }
+  const newA = new Set();
+  for(const o of R){ if(o.created && o.created >= ys && o.created.getFullYear() === Y){ secAdded += o.dur; if(o.artist && !prevA.has(o.artist)) newA.add(o.artist); } }
+  const rel = (a,b) => b>0 ? '<span class="ar">+'+f1(100*a/b)+'%</span> vs '+(Y-1) : 'sin base en '+(Y-1);
+  const K = [['Reproducciones',fi(WR.total_plays),'veces que le diste play'],
+    ['Canciones distintas',fi(WR.distinct_songs),'con al menos una reproducción'],
+    ['Artistas',fi(WR.artists),'escuchados'],
+    ['Géneros',fi(G.tier1_count),''],
+    ['Subgéneros',fi(G.tier2_count),''],
+    ['Duración biblioteca','+'+fi(secAdded/3600)+' h',rel(secAdded,secBefore)],
+    ['Artistas nuevos','+'+fi(newA.size),rel(newA.size,prevA.size)]];
+  const kp = '<div class="kpis">'+K.map(k=>'<div class="kpi"><div class="l">'+k[0]+'</div><div class="v">'+k[1]+'</div><div class="s">'+k[2]+'</div></div>').join('')+'</div>';
+  const gl = a => wList(a, x=>x.genre, ()=>'', x=>x.plays, x=>fi(x.plays)+'<small>plays</small>');
+  const age = LA
+    ? '<div class="stat"><span>'+LA.age+'</span> años</div><p class="dim">Tu música se concentra entre '+LA.window_start+' y '+LA.window_end+' ('+f1(100*LA.window_percentage)+'% de tus reproducciones)</p>'
+      +(LA.real_age!=null?'<p class="dim">Tenés '+LA.real_age+' ('+(LA.difference>0?'+':'')+LA.difference+' de diferencia)</p>':'')
+    : '<div class="empty">Sin años en los metadatos</div>';
+  $('wBody').innerHTML = hero + kp + '<div class="grid" style="margin-top:14px">'
+    + wCard('Géneros','top 5 por reproducciones',gl(G.tier1))
+    + wCard('Subgéneros','top 5 por reproducciones',gl(G.tier2))
+    + wCard('Listening age','la ventana de 5 años que más escuchás',age)
+    + wCard('Top 5 artistas','por minutos escuchados',wList(WR.top_artists,x=>x.artist,x=>fi(x.plays)+' plays · '+x.songs+' canciones',x=>x.minutes,x=>fi(x.minutes)+'<small>min</small>'))
+    + wCard('Top 5 álbumes','por minutos escuchados',wList(WR.top_albums,x=>x.album,x=>x.artist,x=>x.minutes,x=>fi(x.minutes)+'<small>min</small>'),2)
+    + wCard('Top 20 canciones','por reproducciones',wList(WR.top_songs,x=>x.title+' / '+x.artist,()=>'',x=>x.plays,x=>fi(x.plays)+'<small>plays</small>'),3)
+    + '</div>';
+}
+let wInit = false;
+function initWrapped(){
+  $('view-wrapped').innerHTML = '<main><div class="shead"><div><h2 id="wTitle" class="wtitle"></h2><p>Tu resumen de escucha, calculado con los contadores de Navidrome.</p></div>'
+    +'<select id="wYear" class="wyear" aria-label="Año">'+WY.map(v=>'<option>'+v+'</option>').join('')+'</select></div><div id="wBody"></div></main>';
+  $('wYear').addEventListener('change',renderWrapped);
+  renderWrapped(); wInit = true;
+}
+document.querySelector('.tabs').addEventListener('click',e=>{
+  const b = e.target.closest('.tab'); if(!b) return;
+  const w = b.dataset.tab === 'wrapped';
+  document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-pressed', x===b?'true':'false'));
+  $('view-lib').hidden = w; $('view-wrapped').hidden = !w; $('libnav').hidden = w;
+  if(w && !wInit) initWrapped();
+  window.scrollTo(0,0);
+});
 
 setText('meta', fi(R.length)+' canciones leídas de Navidrome el '+new Date(RAW.generated).toLocaleString('es-ES',{dateStyle:'long',timeStyle:'short'}));
 initFilters();

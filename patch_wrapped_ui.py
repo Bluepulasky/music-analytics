@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Sexto parche: dos cajitas nuevas en el Wrapped
-  - Duración de la biblioteca: horas añadidas en el año elegido y % relativo vs la biblioteca al 1 de enero
-  - Artistas nuevos: artistas cuya primera canción se dio de alta ese año y % relativo vs los que ya había
-Se calculan en el navegador con la fecha de alta ("created") de cada canción y siguen al dropdown de año.
+Después de patch_tiles.py:
+  - Top 6 artistas / Top 6 álbumes: la imagen ocupa la caja hasta los bordes, sin radius abajo
+    (queda como divisor recto) y el texto va con padding
+  - Top 10 canciones: imágenes circulares y texto centrado
+  - Mobile (<= 760 px): el top 10 canciones se muestra como lista vertical simple, sin imágenes
 
-Uso: python patch_wrapped_v6.py [ruta/a/navidrome_dashboard.py]
+Uso: python patch_tiles2.py [ruta/a/navidrome_dashboard.py]
 """
 import re
 import shutil
@@ -14,7 +15,7 @@ from pathlib import Path
 
 path = Path(sys.argv[1] if len(sys.argv) > 1 else "navidrome_dashboard.py")
 src = path.read_text(encoding="utf-8")
-shutil.copy(path, path.with_suffix(".py.bak6"))
+shutil.copy(path, path.with_suffix(".py.baktiles2"))
 
 
 def sub(old, new):
@@ -23,24 +24,33 @@ def sub(old, new):
     src = src.replace(old, new)
 
 
-sub("const K = [['Reproducciones'", """const Y = +y, ys = new Date(Y,0,1), prevA = new Set();
-  let secBefore = 0, secAdded = 0;
-  for(const o of R){ if(o.created && o.created < ys){ secBefore += o.dur; if(o.artist) prevA.add(o.artist); } }
-  const newA = new Set();
-  for(const o of R){ if(o.created && o.created >= ys && o.created.getFullYear() === Y){ secAdded += o.dur; if(o.artist && !prevA.has(o.artist)) newA.add(o.artist); } }
-  const rel = (a,b) => b>0 ? '<span class="ar">+'+f1(100*a/b)+'%</span> vs '+(Y-1) : 'sin base en '+(Y-1);
-  const K = [['Reproducciones'""")
+assert "function tile(" in src, "Falta patch_tiles.py"
 
-src, n = re.subn(
-    r"(\['(?:Subgéneros|Géneros tier 2)',fi\(G\.tier2_count\),'subgéneros'\]),?\s*\];",
-    lambda mt: mt.group(1) + """,
-    ['Duración biblioteca','+'+fi(secAdded/3600)+' h',rel(secAdded,secBefore)],
-    ['Artistas nuevos','+'+fi(newA.size),rel(newA.size,prevA.size)]];""",
-    src,
-)
-assert n == 1, f"No encontré el final del array K del Wrapped (n={n})"
+# --- JS: sección de canciones con versión tarjetas (desktop) + lista (mobile)
+src, n = re.subn(r"\+ tiles\('Top 10 canciones',[^\n]*\);", "+ songsSection(B.songs);", src)
+assert n == 1, f"No encontré la línea de Top 10 canciones (n={n})"
 
-sub('<li id="meta"></li>', """<li id="meta"></li>
-      <li>Wrapped, duración de la biblioteca y artistas nuevos: usan la fecha de alta de cada archivo (cuando Navidrome lo indexó). Duración = suma de las canciones dadas de alta en el año; el % es sobre la duración de la biblioteca al 1 de enero. Artista nuevo = su primera canción se dio de alta ese año; el % es sobre los artistas que ya existían. Si todo se indexó en el mismo año, el año anterior no tiene base y no hay %.</li>""")
+sub("let wInit = false;", """function slist(items){
+  return '<ol class="wlist slist">'+items.map((x,i)=>'<li><b>'+(i+1)+'</b><div><div class="wl" title="'+esc(x.title)+'">'+esc(x.title)+'</div>'
+    +'<div class="wa ar">'+esc(x.artist)+(x.year?' - '+x.year:'')+'</div></div><span class="r">'+fi(x.plays)+'<small>plays</small></span></li>').join('')+'</ol>';
+}
+function songsSection(items){
+  if(!items || !items.length) return '';
+  const cards = items.map(x=>tile(x, x.title, '<span class="ar">'+esc(x.artist)+'</span>'+(x.year?' - '+x.year:''), fi(x.plays), 'plays')).join('');
+  return '<section class="tsec"><h3 class="th">Top 10 canciones</h3><div class="tiles c10 songs-d">'+cards+'</div><div class="songs-m">'+slist(items)+'</div></section>';
+}
+let wInit = false;""")
+
+# --- CSS
+sub("@media(max-width:1100px){.grid", """.tiles.c6 .tile{padding:0;overflow:hidden}
+.tiles.c6 .tile img,.tiles.c6 .tile .ph{border-radius:0;margin-bottom:0}
+.tiles.c6 .tile>:not(img):not(.ph){padding-left:12px;padding-right:12px}
+.tiles.c6 .tile .t1{padding-top:12px}
+.tiles.c6 .tile .t3{padding-bottom:14px}
+.tiles.c10 .tile{text-align:center;padding:12px 8px}
+.tiles.c10 .tile img,.tiles.c10 .tile .ph{border-radius:50%}
+.songs-m{display:none}
+@media(max-width:760px){.tiles.songs-d{display:none}.songs-m{display:block}}
+@media(max-width:1100px){.grid""")
 
 path.write_text(src, encoding="utf-8")

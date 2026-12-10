@@ -23,11 +23,11 @@ import random
 import string
 import sys
 import webbrowser
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, date
 from pathlib import Path
 import re
-
+import base64
 import requests
 import yaml
 
@@ -99,6 +99,17 @@ def fetch_songs(params):
 
     return songs
 
+def fetch_cover(params, cover_id, size=600):
+    try:
+        r = requests.get(f"{NAVIDROME_URL}/rest/getCoverArt",
+                         params={**params, "id": cover_id, "size": size}, timeout=30)
+        r.raise_for_status()
+        ctype = r.headers.get("content-type", "")
+        if not ctype.startswith("image/"):
+            return None
+        return f"data:{ctype.split(';')[0]};base64," + base64.b64encode(r.content).decode()
+    except Exception:
+        return None
 
 def to_row(s):
     album_artist = s.get("displayAlbumArtist") or s.get("albumArtist") or ""
@@ -250,6 +261,7 @@ def compute_wrapped(songs, taxonomy):
             "t1": t1,
             "t2": t2,
             "sin": sin,
+            "cover": s.get("coverArt") or s.get("albumId"),
         })
 
     # Totales generales
@@ -336,6 +348,7 @@ def compute_wrapped(songs, taxonomy):
             "artists": Counter(),
             "minutes": 0,
             "plays": 0,
+            "cover": s["cover"],
         })
 
         if s["artist"]:
@@ -357,6 +370,7 @@ def compute_wrapped(songs, taxonomy):
             "artist": a["artists"].most_common(1)[0][0] if a["artists"] else "",
             "minutes": round(a["minutes"]),
             "plays": a["plays"],
+            "cover_id": a["cover"],
         }
         for i, a in enumerate(top_albums, 1)
     ]
@@ -430,9 +444,150 @@ def plotly_tag():
     return f'<script src="{PLOTLY_CDN}"></script>'
 
 
-def build_html(songs):
+def build_covers(songs, taxonomy, params):
+    """Tapas (base64) para los fondos de Géneros, Subgéneros y Top 5 artistas."""
+    maps = build_taxonomy_maps(taxonomy)
+    rows = []
+    for s in songs:
+        plays = int(s.get("playCount") or 0)
+        if plays <= 0:
+            continue
+        artist = clean(s.get("artist"))
+        album = clean(s.get("album"))
+        akey = (str(s.get("albumId")) if s.get("albumId") else f"{artist}||{album}") if album else None
+        t1, t2, _ = classify(tags_of(s), taxonomy, maps)
+        rows.append((artist, akey, s.get("coverArt") or s.get("albumId"),
+                     plays, plays * int(s.get("duration") or 0) / 60, (t1, t2)))
+
+    def genre_cover(tier):
+        gmin = Counter()
+        alb = defaultdict(lambda: defaultdict(lambda: [0.0, None]))
+        for _, akey, cover, _, mins, tiers in rows:
+            for g in tiers[tier]:
+                gmin[g] += mins
+                if akey:
+                    a = alb[g][akey]
+                    a[0] += mins
+                    a[1] = a[1] or cover
+        if not gmin:
+            return None
+        g = gmin.most_common(1)[0][0]
+        return max(alb[g].values(), key=lambda a: a[0])[1] if alb[g] else None
+
+    def artist_cover():
+        amin = Counter()
+        alb = defaultdict(lambda: defaultdict(lambda: [0, None]))
+        for artist, akey, cover, plays, mins, _ in rows:
+            if not artist:
+                continue
+            amin[artist] += mins
+            if akey:
+                a = alb[artist][akey]
+                a[0] += plays
+                a[1] = a[1] or cover
+        if not amin:
+            return None
+        art = amin.most_common(1)[0][0]
+        return max(alb[art].values(), key=lambda a: a[0])[1] if alb[art] else None
+
+    def song_cover():
+        top = max(rows, key=lambda r: (r[3], r[4]), default=None)
+        return top[2] if top else None
+
+    cache = {}
+
+    def get(cid):
+        if not cid:
+            return None
+        if cid not in cache:
+            cache[cid] = fetch_cover(params, cid)
+        return cache[cid]
+
+    return {
+        "genres": get(genre_cover(0)),
+        "subgenres": get(genre_cover(1)),
+        "artists": get(artist_cover()),
+        "songs": get(song_cover()),
+    }
+
+
+def build_boxes(songs, params):
+    """Cajitas del Wrapped: top 6 artistas, top 6 álbumes y top 10 canciones, con tapa."""
+    rows = []
+    for s in songs:
+        plays = int(s.get("playCount") or 0)
+        if plays <= 0:
+            continue
+        artist, album = clean(s.get("artist")), clean(s.get("album"))
+        album_id = s.get("albumId")
+        rows.append({
+            "title": clean(s.get("title")), "artist": artist, "album": album,
+            "akey": (str(album_id) if album_id else f"{artist}||{album}") if album else None,
+            "year": int(s.get("year") or 0), "plays": plays,
+            "mins": plays * int(s.get("duration") or 0) / 60,
+            "cover": s.get("coverArt") or album_id,
+        })
+
+    cache = {}
+
+    def img(cid):
+        if not cid:
+            return None
+        if cid not in cache:
+            cache[cid] = fetch_cover(params, cid, size=300)
+        return cache[cid]
+
+    albums = {}
+    for r in rows:
+        if not r["akey"]:
+            continue
+        a = albums.setdefault(r["akey"], {"album": r["album"], "mins": 0.0, "artists": Counter(),
+                                          "years": Counter(), "cover": r["cover"]})
+        a["mins"] += r["mins"]
+        if r["artist"]:
+            a["artists"][r["artist"]] += 1
+        if r["year"] > 0:
+            a["years"][r["year"]] += 1
+    top_albums = sorted(albums.values(), key=lambda a: a["mins"], reverse=True)[:6]
+
+    artists = {}
+    for r in rows:
+        if not r["artist"]:
+            continue
+        a = artists.setdefault(r["artist"], {"mins": 0.0, "albums": {}})
+        a["mins"] += r["mins"]
+        if r["akey"]:
+            al = a["albums"].setdefault(r["akey"], [0, r["cover"]])
+            al[0] += r["plays"]
+    top_artists = sorted(artists.items(), key=lambda kv: kv[1]["mins"], reverse=True)[:6]
+
+    top_songs = sorted(rows, key=lambda r: (r["plays"], r["mins"]), reverse=True)[:10]
+
+    return {
+        "artists": [
+            {"artist": n, "minutes": round(a["mins"]),
+             "img": img(max(a["albums"].values(), key=lambda al: al[0])[1]) if a["albums"] else None}
+            for n, a in top_artists
+        ],
+        "albums": [
+            {"album": a["album"],
+             "artist": a["artists"].most_common(1)[0][0] if a["artists"] else "",
+             "year": a["years"].most_common(1)[0][0] if a["years"] else 0,
+             "minutes": round(a["mins"]), "img": img(a["cover"])}
+            for a in top_albums
+        ],
+        "songs": [
+            {"title": r["title"], "artist": r["artist"], "year": r["year"],
+             "plays": r["plays"], "img": img(r["cover"])}
+            for r in top_songs
+        ],
+    }
+
+
+def build_html(songs, params):
     taxonomy = load_generos()
     wrapped = compute_wrapped(songs, taxonomy)
+    wrapped["boxes"] = build_boxes(songs, params)
 
     payload = {
         "generated": datetime.now().isoformat(timespec="minutes"),
@@ -454,15 +609,15 @@ def build_html(songs):
 def main():
     user, password = load_credentials()
 
-
-    songs = fetch_songs(auth_params(user, password))
+    params = auth_params(user, password)
+    songs = fetch_songs(params)
 
     if not songs:
         sys.exit("Navidrome no devolvió canciones.")
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 
-    OUTPUT.write_text(build_html(songs), encoding="utf-8")
+    OUTPUT.write_text(build_html(songs, params), encoding="utf-8")
 
 
     if "--open" in sys.argv:
@@ -533,7 +688,7 @@ section{margin-top:44px}
 .kpi .s{font-size:12px;color:var(--dim)}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
 .w2{grid-column:span 2}.w3{grid-column:span 3}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 16px 12px;min-width:0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 24px;min-width:0}
 .card h3{margin:0;font-size:18px}
 .sub{margin:2px 0 8px;color:var(--dim);font-size:12.5px;min-height:1em}
 .chart{width:100%}
@@ -574,14 +729,14 @@ footer li{margin:4px 0}
 .tab[aria-pressed=true]{background:var(--amber);border-color:var(--amber);color:#04140d}
 [hidden]{display:none!important}
 .wlist{margin:6px 0 0;padding:0;list-style:none}
-.wlist li{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+.wlist li{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:10px;align-items:center;padding:8px 0;}
 .wlist b{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;color:var(--amber);font-size:18px}
 .wlist .wl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wlist .wa{color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wlist .r{color:var(--dim);font-size:12.5px;text-align:right;white-space:nowrap}
 .wbar{background:var(--line);border-radius:4px;height:6px;margin-top:5px}
 .wbar i{display:block;height:100%;border-radius:4px;background:var(--amber)}
-.wyear{font-size:24px;font-weight:600;padding:12px 18px;min-width:180px;border-radius:10px;cursor:pointer}
+.wyear{font-size:20px;font-weight:600;padding:12px 18px;min-width:120px;border-radius:10px;cursor:pointer}
 .tab{font-size:15px;font-weight:600;letter-spacing:-.01em;padding:8px 18px}
 #view-wrapped .shead h2{font-size:24px;font-weight:700;letter-spacing:-.02em}
 #view-wrapped .card h3,#view-wrapped .kpi .l{font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);font-weight:600}
@@ -593,9 +748,40 @@ footer li{margin:4px 0}
 #view-wrapped .wlist .wl{font-size:15px;font-weight:500}
 #view-wrapped .wlist .r{font-size:20px;font-weight:650;letter-spacing:-.02em;color:var(--text)}
 #view-wrapped .wlist .r small{font-size:12px;font-weight:500;letter-spacing:0;color:var(--dim);margin-left:4px}
-#view-wrapped .card h3{color:#f2f5fa}
 #view-wrapped .ar{color:var(--amber)}
 #view-wrapped .hero .lab{font-size:clamp(30px,5vw,52px);font-weight:700;letter-spacing:-.03em;line-height:1.1;color:#f2f5fa;margin-bottom:8px}
+.card.hascover{position:relative;overflow:hidden}
+.card.hascover::before{content:"";position:absolute;inset:0;background:var(--cover) center top/cover no-repeat;opacity:.2;pointer-events:none}
+.card.hascover>*{position:relative}
+#wAge{grid-row:span 2}
+@media(max-width:760px){#wAge{grid-row:auto;order:-1}}
+.card.hasfade{position:relative;overflow:hidden}
+.card.hasfade::before{content:"";position:absolute;inset:0 0 auto 0;height:42%;background:var(--cover) center 30%/cover no-repeat;opacity:.2;pointer-events:none;-webkit-mask-image:linear-gradient(to bottom,#000 0%,transparent 100%);mask-image:linear-gradient(to bottom,#000 0%,transparent 100%)}
+.card.hasfade>*{position:relative}
+.tsec{margin-top:22px}
+.th{margin:0 0 10px;font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:#f2f5fa;font-weight:600}
+.tiles{display:grid;gap:12px}
+.tiles.c6{grid-template-columns:repeat(6,minmax(0,1fr))}
+.tiles.c10{grid-template-columns:repeat(10,minmax(0,1fr))}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;min-width:0}
+.tile img,.tile .ph{display:block;width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:6px;background:var(--line);margin-bottom:8px}
+.tile .t1{font-size:16px;font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile .t2{font-size:12px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile .t3{margin-top:6px;font-size:20px;font-weight:650;letter-spacing:-.02em}
+.tile .t3 small{font-size:12px;font-weight:500;color:var(--dim);margin-left:4px;letter-spacing:0}
+.tiles.c10 .t1{font-size:12.5px}
+.tiles.c10 .t3{font-size:16px}
+@media(max-width:1100px){.tiles.c6{grid-template-columns:repeat(3,minmax(0,1fr))}.tiles.c10{grid-template-columns:repeat(5,minmax(0,1fr))}}
+@media(max-width:760px){.tiles.c6{grid-template-columns:repeat(2,minmax(0,1fr))}.tiles.c10{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.tiles.c6 .tile{padding:0;overflow:hidden}
+.tiles.c6 .tile img,.tiles.c6 .tile .ph{border-radius:0;margin-bottom:0}
+.tiles.c6 .tile>:not(img):not(.ph){padding-left:16px;padding-right:16px}
+.tiles.c6 .tile .t1{padding-top:16px}
+.tiles.c6 .tile .t3{padding-bottom:16px}
+.tiles.c10 .tile{text-align:center;padding:12px 8px}
+.tiles.c10 .tile img,.tiles.c10 .tile .ph{border-radius:50%;width:75%;margin:0 auto 8px;border:1px solid #444}
+.songs-m{display:none}
+@media(max-width:760px){.tiles.songs-d{display:none}.songs-m{display:block}}
 @media(max-width:1100px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.w3{grid-column:span 2}}
 @media(max-width:760px){
   .grid{grid-template-columns:minmax(0,1fr)}.w2,.w3{grid-column:auto}
@@ -1341,15 +1527,22 @@ function update(){
 /* ---------- NavidromeWrapped ---------- */
 const WR = RAW.wrapped;
 const WY = (WR.years && WR.years.length ? WR.years : [WR.year]).slice().sort((a,b)=>b-a);
-const lhtml = (x,label) => x.title!==undefined && x.artist!==undefined
-  ? esc(x.title)+' / <span class="ar">'+esc(x.artist)+'</span>' : esc(label(x));
+const lhtml = (x,label) => esc(label(x));
 function wList(arr, label, sub, val, right){
   const mx = Math.max(1, ...arr.map(val));
   return '<ol class="wlist">'+arr.map(x=>'<li><b>'+x.rank+'</b><div><div class="wl" title="'+esc(label(x))+'">'+lhtml(x,label)+'</div>'
-    +(sub(x)?'<div class="wa'+(x.album!==undefined?' ar':'')+'">'+esc(sub(x))+'</div>':'')+'</div><span class="r">'+right(x)+'</span></li>').join('')+'</ol>';
+    +(sub(x)?'<div class="wa'+(x.album!==undefined||x.title!==undefined?' ar':'')+'">'+esc(sub(x))+'</div>':'')+'</div><span class="r">'+right(x)+'</span></li>').join('')+'</ol>';
 }
-const wCard = (t,s,body,w) => '<article class="card w'+(w||1)+'"><h3>'+t+'</h3>'+body+'</article>';
-function renderWrapped(){
+const wCard = (t,s,body,w,id) => '<article class="card w'+(w||1)+'"'+(id?' id="'+id+'"':'')+'><h3>'+t+'</h3>'+body+'</article>';
+function applyCovers(){
+  const C = WR.covers || {};
+  [['wGen',C.genres],['wSub',C.subgenres],['wArt',C.artists],['wSongs',C.songs,'hasfade']].forEach(([id,img,cls])=>{
+    const el = $(id); if(!el || !img) return;
+    el.classList.add(cls||'hascover'); el.style.setProperty('--cover','url("'+img+'")');
+  });
+}
+function renderWrapped(){ renderWrapped0(); applyCovers(); }
+function renderWrapped0(){
   const y = $('wYear').value, G = WR.genres, LA = WR.listening_age;
   $('wTitle').textContent = 'NavidromeWrapped - Tu ' + y + ' en música';
   if(!WR.total_plays){ $('wBody').innerHTML='<div class="card"><div class="empty">Navidrome no devolvió reproducciones para este usuario.</div></div>'; return; }
@@ -1376,14 +1569,40 @@ function renderWrapped(){
     ? '<div class="stat"><span>'+LA.age+'</span> años</div><p class="dim">Tu música se concentra entre '+LA.window_start+' y '+LA.window_end+' ('+f1(100*LA.window_percentage)+'% de tus reproducciones)</p>'
       +(LA.real_age!=null?'<p class="dim">Tenés '+LA.real_age+' ('+(LA.difference>0?'+':'')+LA.difference+' de diferencia)</p>':'')
     : '<div class="empty">Sin años en los metadatos</div>';
+  const B = WR.boxes || {};
   $('wBody').innerHTML = hero + kp + '<div class="grid" style="margin-top:14px">'
-    + wCard('Géneros','top 5 por reproducciones',gl(G.tier1))
-    + wCard('Subgéneros','top 5 por reproducciones',gl(G.tier2))
-    + wCard('Listening age','la ventana de 5 años que más escuchás',age)
-    + wCard('Top 5 artistas','por minutos escuchados',wList(WR.top_artists,x=>x.artist,x=>fi(x.plays)+' plays · '+x.songs+' canciones',x=>x.minutes,x=>fi(x.minutes)+'<small>min</small>'))
-    + wCard('Top 5 álbumes','por minutos escuchados',wList(WR.top_albums,x=>x.album,x=>x.artist,x=>x.minutes,x=>fi(x.minutes)+'<small>min</small>'),2)
-    + wCard('Top 20 canciones','por reproducciones',wList(WR.top_songs,x=>x.title+' / '+x.artist,()=>'',x=>x.plays,x=>fi(x.plays)+'<small>plays</small>'),3)
-    + '</div>';
+    + wCard('Géneros','',gl(G.tier1))
+    + wCard('Subgéneros','',gl(G.tier2))
+    + wCard('Listening age','',age)
+    + '</div>'
+    + tiles('Top 6 artistas', B.artists, 'c6', x=>tile(x, x.artist, '', fi(x.minutes), 'min'))
+    + tiles('Top 6 álbumes', B.albums, 'c6', x=>tile(x, x.album, '<span class="ar">'+esc(x.artist)+'</span>'+(x.year?' - '+x.year:''), fi(x.minutes), 'min'))
+    + songsSection(B.songs);
+  const cov = WR.top_albums[0] && WR.top_albums[0].cover;
+  const ac = $('wAlbums');
+  if(cov && ac){
+    ac.classList.add('hascover');
+    ac.style.setProperty('--cover','url("'+cov+'")');
+  }
+}
+function tile(x, name, line2, val, unit){
+  return '<div class="tile">'+(x.img ? '<img src="'+x.img+'" alt="">' : '<div class="ph"></div>')
+    +'<div class="t1" title="'+esc(name)+'">'+esc(name)+'</div>'
+    +(line2 ? '<div class="t2">'+line2+'</div>' : '')
+    +'<div class="t3">'+val+'<small>'+unit+'</small></div></div>';
+}
+function tiles(title, items, cls, fn){
+  if(!items || !items.length) return '';
+  return '<section class="tsec"><h3 class="th">'+title+'</h3><div class="tiles '+cls+'">'+items.map(fn).join('')+'</div></section>';
+}
+function slist(items){
+  return '<ol class="wlist slist">'+items.map((x,i)=>'<li><b>'+(i+1)+'</b><div><div class="wl" title="'+esc(x.title)+'">'+esc(x.title)+'</div>'
+    +'<div class="wa ar">'+esc(x.artist)+(x.year?' - '+x.year:'')+'</div></div><span class="r">'+fi(x.plays)+'<small>plays</small></span></li>').join('')+'</ol>';
+}
+function songsSection(items){
+  if(!items || !items.length) return '';
+  const cards = items.map(x=>tile(x, x.title, '<span class="ar">'+esc(x.artist)+'</span>'+(x.year?' - '+x.year:''), fi(x.plays), 'plays')).join('');
+  return '<section class="tsec"><h3 class="th">Top 10 canciones</h3><div class="tiles c10 songs-d">'+cards+'</div><div class="songs-m">'+slist(items)+'</div></section>';
 }
 let wInit = false;
 function initWrapped(){
